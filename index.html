@@ -1,0 +1,1053 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shared fridge tracker</title>
+<meta name="claude:search" content="A shared fridge tracker for roommates. Type an item, its owner, quantity and expiry date, press Enter, and it joins a list sorted by soonest expiry, which can be filtered to one roommate. Items can be edited, counted up or down, marked used up or deleted with undo, and are saved in the browser. Items expiring within two days are highlighted orange and expired items red. Similar to a pantry or food expiry tracker.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com/3.4.16?plugins=container-queries"></script>
+<script>
+tailwind.config={darkMode:['variant',['@media (prefers-color-scheme: dark){&:not(:root[data-theme=light] *)}','&:is(:root[data-theme=dark] *)']],theme:{extend:{fontFamily:{sans:['Inter','system-ui','sans-serif'],display:['Rubik','Inter','system-ui','sans-serif']}}}};
+</script>
+<style>
+:root{color-scheme:light dark}:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+html,body,#root{height:100%}body{margin:0;background:#f8fafc}
+:root[data-theme=dark] body{background:#020617}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) body{background:#020617}}
+</style>
+</head>
+<body class="font-sans">
+<div id="root"><p style="padding:24px 16px;font:16px system-ui">Loading the fridge…</p></div>
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
+<script type="text/babel" data-presets="react">
+const { useEffect, useMemo, useRef, useState } = React;
+
+/* ==========================================================================
+   Shared Fridge Tracker
+   Quick-add form + list sorted by expiry (soonest first).
+   Items expiring within 2 days are orange, expired items are red.
+   Tap an item to edit it; one-tap +/− quantity; "Used up" and Delete
+   remove an item, leaving an Undo row in its place for a few seconds.
+   Filter the list by owner.
+   Items and the last owner name are saved in localStorage.
+   ========================================================================== */
+
+/* ---------- Constants ---------- */
+
+const SOON_DAYS = 2; // "expiring soon" = today, tomorrow or the day after
+const UNDO_MS = 6000; // how long the Undo row stays after removing an item
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/* ---------- Date helpers (all local time, never UTC) ---------- */
+
+// "2026-12-20" -> Date at local midnight (new Date("2026-12-20") would be UTC)
+function parseLocalDate(iso) {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+
+function startOfToday() {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function toISODate(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function addDays(date, days) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+}
+
+// Whole days from today until the expiry date (negative = already expired).
+// Math.round absorbs the 23/25-hour days around daylight saving changes.
+function daysUntil(isoDate, today = startOfToday()) {
+  return Math.round((parseLocalDate(isoDate) - today) / MS_PER_DAY);
+}
+
+/* ---------- Item logic ---------- */
+
+function getExpiryStatus(days) {
+  if (days < 0) return "expired";
+  if (days <= SOON_DAYS) return "soon";
+  return "fresh";
+}
+
+function describeExpiry(days) {
+  if (days < -1) return `Expired ${-days} days ago`;
+  if (days === -1) return "Expired yesterday";
+  if (days === 0) return "Expires today";
+  if (days === 1) return "Expires tomorrow";
+  return `Expires in ${days} days`;
+}
+
+// ISO dates (YYYY-MM-DD) sort correctly as strings; ties keep the order added.
+function sortByExpiry(items) {
+  return [...items].sort(
+    (a, b) => a.expiry.localeCompare(b.expiry) || a.createdAt - b.createdAt
+  );
+}
+
+// A positive whole number: "3" and " 12 " pass; "", "0", "-2", "1.5" and "abc" don't.
+// (A number input reports text it can't read, like "-" or "e", as "".)
+function isValidQuantity(quantity) {
+  return /^\s*\d+\s*$/.test(String(quantity)) && Number(quantity) >= 1;
+}
+
+const QUANTITY_MESSAGE = "Enter a whole number of 1 or more.";
+
+// Returns the first problem as { message, field } or null if the form is valid.
+// `field` is the key of the input that needs fixing.
+function validateItem({ name, owner, quantity, expiry }) {
+  if (!name.trim()) return { message: "Add an item name.", field: "name" };
+  if (!owner.trim()) return { message: "Add whose item it is.", field: "owner" };
+  if (!isValidQuantity(quantity)) return { message: QUANTITY_MESSAGE, field: "quantity" };
+  if (!expiry) return { message: "Add an expiry date.", field: "expiry" };
+  return null;
+}
+
+// Trims text and turns the quantity into a number. Only call after validateItem passes.
+function cleanFields({ name, owner, quantity, expiry }) {
+  return {
+    name: name.trim(),
+    owner: tidyOwnerName(owner),
+    quantity: Number(quantity),
+    expiry,
+  };
+}
+
+/* ---------- Owners ---------- */
+
+// "  maya   lee " -> "maya lee": trims and collapses inner spaces, keeps capitals.
+function tidyOwnerName(owner) {
+  return owner.trim().replace(/\s+/g, " ");
+}
+
+// Key used to decide whether two names are the same owner: "MAYA " and "maya" match.
+function ownerKey(owner) {
+  return tidyOwnerName(owner).toLocaleLowerCase();
+}
+
+// How readable a spelling is: "Maya" (2) beats "MAYA" (1) beats "maya" (0).
+function readability(name) {
+  if (/^\p{Lu}\p{Ll}/u.test(name)) return 2;
+  if (/^\p{Lu}/u.test(name)) return 1;
+  return 0;
+}
+
+// Picks the spelling to show for one owner: the most readable one,
+// then the most used, then alphabetical.
+function pickDisplayName(spellings) {
+  return Object.entries(spellings).sort(
+    ([a, countA], [b, countB]) =>
+      readability(b) - readability(a) || countB - countA || a.localeCompare(b)
+  )[0][0];
+}
+
+// One entry per owner in the fridge: [{ key, name, count }], sorted by name.
+// count is the number of items, not the total quantity.
+function groupOwners(items) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = ownerKey(item.owner);
+    const group = groups.get(key) ?? { key, count: 0, spellings: {} };
+    group.count += 1;
+    group.spellings[item.owner] = (group.spellings[item.owner] ?? 0) + 1;
+    groups.set(key, group);
+  }
+  return [...groups.values()]
+    .map(({ key, count, spellings }) => ({ key, count, name: pickDisplayName(spellings) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+let nextId = 1;
+function createItem(fields) {
+  return {
+    id: `item-${Date.now()}-${nextId++}`,
+    ...cleanFields(fields),
+    createdAt: Date.now(),
+  };
+}
+
+// Sample data so the list isn't empty on first load (dates relative to today).
+function makeSampleItems() {
+  const today = startOfToday();
+  const sample = [
+    { name: "Greek yogurt", owner: "Maya", quantity: 2, offset: -1 },
+    { name: "Spinach", owner: "Leo", quantity: 1, offset: 1 },
+    { name: "Leftover pad thai", owner: "Sam", quantity: 1, offset: 0 },
+    { name: "Oat milk", owner: "Maya", quantity: 1, offset: 6 },
+    { name: "Eggs", owner: "Leo", quantity: 10, offset: 12 },
+  ];
+  return sample.map((s) =>
+    createItem({ ...s, expiry: toISODate(addDays(today, s.offset)) })
+  );
+}
+
+/* ---------- Persistence (localStorage) ---------- */
+
+// Versioned keys: if the item shape changes later, bump v1 and convert old data.
+const STORAGE_KEYS = {
+  items: "shared-fridge:v1:items",
+  lastOwner: "shared-fridge:v1:last-owner",
+  corruptBackup: "shared-fridge:v1:items-unreadable-backup",
+};
+
+// localStorage can be missing or throw (private mode, sandboxed frames, full quota),
+// so every access goes through these two helpers and never throws.
+function readStorage(key) {
+  try {
+    return { ok: true, value: window.localStorage.getItem(key) };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+function writeStorage(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidISODate(value) {
+  if (typeof value !== "string" || !ISO_DATE.test(value)) return false;
+  const date = parseLocalDate(value);
+  return !Number.isNaN(date.getTime()) && toISODate(date) === value; // rejects 2026-02-31
+}
+
+// Turns one saved record back into an item, or returns null if it can't be trusted.
+function reviveItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const { id, name, owner, quantity, expiry, createdAt } = raw;
+  if (typeof id !== "string" || !id) return null;
+  if (typeof name !== "string" || !name.trim()) return null;
+  if (typeof owner !== "string" || !owner.trim()) return null;
+  if (!isValidISODate(expiry)) return null;
+  return {
+    id,
+    // Saved data (not typed input): a damaged quantity is repaired to 1 rather than
+    // dropping the whole item.
+    ...cleanFields({ name, owner, quantity: isValidQuantity(quantity) ? quantity : 1, expiry }),
+    createdAt: Number.isFinite(createdAt) ? createdAt : 0,
+  };
+}
+
+// Returns { items, notice }. notice is a message for the user, or "" if all went well.
+//   - nothing saved yet  -> sample items (first visit)
+//   - storage blocked    -> sample items, with a notice that changes won't be saved
+//   - unreadable JSON    -> empty list; the raw text is kept under a backup key
+//   - some bad records   -> keep the good ones, skip the rest
+function loadItems() {
+  const stored = readStorage(STORAGE_KEYS.items);
+  if (!stored.ok) {
+    return { items: makeSampleItems(), notice: "This browser is blocking storage, so changes won't be saved." };
+  }
+  if (stored.value === null) return { items: makeSampleItems(), notice: "" };
+
+  let parsed;
+  try {
+    parsed = JSON.parse(stored.value);
+  } catch {
+    parsed = undefined;
+  }
+  if (!Array.isArray(parsed)) {
+    writeStorage(STORAGE_KEYS.corruptBackup, stored.value);
+    return { items: [], notice: "Your saved list couldn't be read, so the app started with an empty list." };
+  }
+
+  const seen = new Set();
+  const items = [];
+  for (const raw of parsed) {
+    const item = reviveItem(raw);
+    if (item && !seen.has(item.id)) {
+      seen.add(item.id);
+      items.push(item);
+    }
+  }
+  const skipped = parsed.length - items.length;
+  const notice =
+    skipped > 0 ? `${skipped} saved ${skipped === 1 ? "item was" : "items were"} damaged and skipped.` : "";
+  return { items, notice };
+}
+
+function saveItems(items) {
+  return writeStorage(STORAGE_KEYS.items, JSON.stringify(items));
+}
+
+function loadLastOwner() {
+  const { value } = readStorage(STORAGE_KEYS.lastOwner);
+  return typeof value === "string" ? value : "";
+}
+
+function saveLastOwner(owner) {
+  writeStorage(STORAGE_KEYS.lastOwner, owner);
+}
+
+/* ---------- Styling per status (Tailwind) ---------- */
+
+const STATUS_STYLES = {
+  expired: {
+    row: "border-red-500 bg-red-50 dark:bg-red-950/60",
+    badge: "bg-red-600 text-white",
+  },
+  soon: {
+    row: "border-orange-400 bg-orange-50 dark:bg-orange-950/50",
+    badge: "bg-orange-500 text-white",
+  },
+  fresh: {
+    row: "border-transparent bg-white dark:bg-slate-900",
+    badge: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200",
+  },
+};
+
+const inputClass =
+  "h-11 w-full rounded-lg border border-slate-300 bg-white px-3 text-base text-slate-900 " +
+  "placeholder:text-slate-400 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-400 " +
+  "aria-[invalid=true]:border-red-500 aria-[invalid=true]:ring-2 aria-[invalid=true]:ring-red-500 " +
+  "dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100";
+
+/* ---------- Components ---------- */
+
+function Field({ label, htmlFor, children, className = "" }) {
+  return (
+    <div className={`flex flex-col gap-1 ${className}`}>
+      <label htmlFor={htmlFor} className="text-sm font-medium text-sky-50">
+        {label}
+      </label>
+      {children}
+    </div>
+  );
+}
+
+function QuickAddForm({ onAdd, knownOwners }) {
+  const emptyForm = { name: "", owner: "", quantity: 1, expiry: "" };
+  // Start with the owner name used last time, so it doesn't need retyping.
+  const [form, setForm] = useState(() => ({ ...emptyForm, owner: loadLastOwner() }));
+  const [problem, setProblem] = useState(null); // { message, field } from validateItem
+  const nameRef = useRef(null);
+
+  const update = (field) => (e) => {
+    setForm((prev) => ({ ...prev, [field]: e.target.value }));
+    if (problem) setProblem(null);
+  };
+  const invalid = (field) => (problem?.field === field ? "true" : undefined);
+
+  // Enter in any field submits the form (native form behavior).
+  // On a problem nothing is added and every value stays, so only that field needs fixing.
+  function handleSubmit(e) {
+    e.preventDefault();
+    const found = validateItem(form);
+    if (found) {
+      setProblem(found);
+      const input = document.getElementById(`item-${found.field}`);
+      input?.focus();
+      input?.select?.();
+      return;
+    }
+
+    const item = createItem(form);
+    onAdd(item);
+    saveLastOwner(item.owner);
+    // Keep the owner: people usually add several of their own items in a row.
+    setForm((prev) => ({ ...emptyForm, owner: prev.owner }));
+    nameRef.current?.focus();
+  }
+
+  return (
+    <form onSubmit={handleSubmit} noValidate aria-label="Add an item">
+      {/* Phone: 2 columns. Tablet / side pane: Item, Owner, Qty then Expires + Add.
+          Wide desktop: everything on one row. */}
+      <div className="grid grid-cols-2 gap-3 @[640px]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_5rem] @[640px]:items-end @[1024px]:grid-cols-[minmax(0,2fr)_minmax(0,1.2fr)_5rem_minmax(10rem,1.3fr)_auto]">
+        <Field label="Item" htmlFor="item-name" className="col-span-2 @[640px]:col-span-1">
+          <input
+            id="item-name"
+            aria-invalid={invalid("name")}
+            aria-describedby="add-form-message"
+            ref={nameRef}
+            className={inputClass}
+            placeholder="e.g. Hummus"
+            value={form.name}
+            onChange={update("name")}
+            autoFocus
+            autoComplete="off"
+          />
+        </Field>
+        <Field label="Owner" htmlFor="item-owner">
+          <input
+            id="item-owner"
+            aria-invalid={invalid("owner")}
+            aria-describedby="add-form-message"
+            className={inputClass}
+            placeholder="Roommate"
+            list="owner-options"
+            value={form.owner}
+            onChange={update("owner")}
+            autoComplete="off"
+          />
+          <datalist id="owner-options">
+            {knownOwners.map((o) => (
+              <option key={o} value={o} />
+            ))}
+          </datalist>
+        </Field>
+        <Field label="Qty" htmlFor="item-quantity">
+          <input
+            id="item-quantity"
+            aria-invalid={invalid("quantity")}
+            aria-describedby="add-form-message"
+            type="number"
+            min="1"
+            step="1"
+            inputMode="numeric"
+            className={inputClass}
+            value={form.quantity}
+            onChange={update("quantity")}
+          />
+        </Field>
+        <Field label="Expires" htmlFor="item-expiry" className="col-span-2 @[640px]:col-span-2 @[1024px]:col-span-1">
+          <input
+            id="item-expiry"
+            aria-invalid={invalid("expiry")}
+            aria-describedby="add-form-message"
+            type="date"
+            className={inputClass}
+            value={form.expiry}
+            onChange={update("expiry")}
+          />
+        </Field>
+        <button
+          type="submit"
+          className="col-span-2 h-11 rounded-lg bg-orange-500 px-5 text-base font-semibold text-white hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-white @[640px]:col-span-1"
+        >
+          Add
+        </button>
+      </div>
+      <p id="add-form-message" className="mt-2 min-h-[1.5rem] text-sm text-sky-100" role="status" aria-live="polite">
+        {problem ? (
+          <span className="font-semibold text-orange-200">{problem.message}</span>
+        ) : (
+          "Press Enter in any field to add."
+        )}
+      </p>
+    </form>
+  );
+}
+
+function pluralItems(n) {
+  return `${n} ${n === 1 ? "item" : "items"}`;
+}
+
+// Counts items (each item once, whatever its quantity) in the visible list.
+function ExpirySummary({ items, totalCount, today }) {
+  const counts = items.reduce(
+    (acc, item) => {
+      acc[getExpiryStatus(daysUntil(item.expiry, today))] += 1;
+      return acc;
+    },
+    { expired: 0, soon: 0, fresh: 0 }
+  );
+  return (
+    <p className="text-base text-slate-600 dark:text-slate-300" aria-live="polite">
+      {items.length === totalCount ? pluralItems(totalCount) : `${items.length} of ${pluralItems(totalCount)}`}
+      {counts.expired > 0 && (
+        <span className="font-semibold text-red-600 dark:text-red-400"> · {counts.expired} expired</span>
+      )}
+      {counts.soon > 0 && (
+        <span className="font-semibold text-orange-600 dark:text-orange-400"> · {counts.soon} expiring soon</span>
+      )}
+    </p>
+  );
+}
+
+const smallButton =
+  "h-11 min-w-[2.75rem] rounded-lg text-base font-semibold focus:outline-none focus:ring-2 focus:ring-sky-400";
+
+// One-tap quantity stepper. "−" stops at 1; use "Used up" to remove the item.
+function QuantityStepper({ item, onChange }) {
+  return (
+    <div className="flex shrink-0 items-center rounded-lg bg-white/70 ring-1 ring-slate-200 dark:bg-slate-950/40 dark:ring-slate-700">
+      <button
+        type="button"
+        onClick={() => onChange(-1)}
+        disabled={item.quantity <= 1}
+        aria-label={`One less ${item.name}`}
+        className={`${smallButton} text-slate-700 hover:bg-slate-200 disabled:opacity-30 disabled:hover:bg-transparent dark:text-slate-200 dark:hover:bg-slate-800`}
+      >
+        −
+      </button>
+      <span
+        className="w-8 text-center text-base font-semibold tabular-nums text-slate-900 dark:text-slate-50"
+        aria-label={`Quantity ${item.quantity}`}
+      >
+        {item.quantity}
+      </span>
+      <button
+        type="button"
+        onClick={() => onChange(1)}
+        aria-label={`One more ${item.name}`}
+        className={`${smallButton} text-slate-700 hover:bg-slate-200 dark:text-slate-200 dark:hover:bg-slate-800`}
+      >
+        +
+      </button>
+    </div>
+  );
+}
+
+function ItemRow({ item, ownerName, today, onEdit, onQuantityChange, onUsedUp, onDelete }) {
+  const days = daysUntil(item.expiry, today);
+  const status = getExpiryStatus(days);
+  const styles = STATUS_STYLES[status];
+  const dateText = parseLocalDate(item.expiry).toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+
+  return (
+    <li
+      className={`flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border-l-8 py-2 pl-2 pr-3 shadow-sm ${styles.row}`}
+      data-status={status}
+    >
+      {/* The whole text area is one button: tap it to edit the item. */}
+      <button
+        type="button"
+        onClick={onEdit}
+        aria-label={`Edit ${item.name}`}
+        className="flex min-h-[2.75rem] min-w-0 flex-1 basis-full flex-col items-start gap-1 rounded-lg @[640px]:min-w-[14rem] @[640px]:basis-0 @[640px]:flex-row @[640px]:items-center @[640px]:gap-3 px-2 py-1 text-left hover:bg-black/5 focus:outline-none focus:ring-2 focus:ring-sky-400 dark:hover:bg-white/5"
+      >
+        <span className="w-full min-w-0 flex-1">
+          <span className="item-name line-clamp-2 text-lg font-semibold leading-snug text-slate-900 [overflow-wrap:anywhere] dark:text-slate-50">
+            {item.name}
+          </span>
+          <span className="block truncate text-sm text-slate-600 dark:text-slate-300">{ownerName}</span>
+        </span>
+        {/* Phone: badge and date on one line under the name. Wider: stacked on the right. */}
+        <span className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 @[640px]:flex-col @[640px]:items-end @[640px]:text-right">
+          <span className={`whitespace-nowrap rounded-full px-3 py-0.5 text-sm font-semibold ${styles.badge}`}>
+            {describeExpiry(days)}
+          </span>
+          <span className="text-sm text-slate-500 dark:text-slate-400">{dateText}</span>
+        </span>
+      </button>
+      {/* Wraps onto another line rather than overflowing (narrow screens, large text). */}
+      <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+        <QuantityStepper item={item} onChange={onQuantityChange} />
+        <button
+          type="button"
+          onClick={onUsedUp}
+          className={`${smallButton} px-3 text-sm text-sky-800 ring-1 ring-sky-200 hover:bg-sky-100 dark:text-sky-300 dark:ring-sky-800 dark:hover:bg-sky-900/60`}
+        >
+          Used up
+        </button>
+        <button
+          type="button"
+          onClick={onDelete}
+          aria-label={`Delete ${item.name}`}
+          className={`${smallButton} px-3 text-sm text-red-700 hover:bg-red-100 dark:text-red-400 dark:hover:bg-red-950`}
+        >
+          Delete
+        </button>
+      </div>
+    </li>
+  );
+}
+
+// Label + input for the inline editor (the label wraps the input, so no ids needed).
+function EditField({ label, className = "", children }) {
+  return (
+    <label className={`flex flex-col gap-1 ${className}`}>
+      <span className="text-sm font-medium text-slate-700 dark:text-slate-200">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+// Inline editor that replaces a row. Enter saves, Escape cancels.
+function ItemEditRow({ item, onSave, onCancel, onDelete }) {
+  const [form, setForm] = useState({
+    name: item.name,
+    owner: item.owner,
+    quantity: item.quantity,
+    expiry: item.expiry,
+  });
+  const [problem, setProblem] = useState(null); // { message, field } from validateItem
+  const formRef = useRef(null);
+
+  const update = (field) => (e) => {
+    setForm((prev) => ({ ...prev, [field]: e.target.value }));
+    if (problem) setProblem(null);
+  };
+  const invalid = (field) => (problem?.field === field ? "true" : undefined);
+  const messageId = `edit-message-${item.id}`;
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    // On a problem nothing is saved and every value stays, so only that field needs fixing.
+    const found = validateItem(form);
+    if (found) {
+      setProblem(found);
+      const input = formRef.current?.querySelector(`[name="${found.field}"]`);
+      input?.focus();
+      input?.select?.();
+      return;
+    }
+    onSave(cleanFields(form));
+  }
+
+  function handleKeyDown(e) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onCancel();
+    }
+  }
+
+  return (
+    <li className="rounded-xl border-l-8 border-sky-500 bg-sky-50 px-4 py-3 shadow-sm dark:bg-sky-950/60">
+      <form
+        ref={formRef}
+        onSubmit={handleSubmit}
+        onKeyDown={handleKeyDown}
+        noValidate
+        aria-label={`Edit ${item.name}`}
+      >
+        <div className="grid grid-cols-2 gap-x-2 gap-y-2 @[640px]:grid-cols-[minmax(0,2fr)_minmax(0,1.2fr)_5rem_minmax(10rem,1.4fr)] @[640px]:items-end">
+          <EditField label="Item" className="col-span-2 @[640px]:col-span-1">
+            <input
+              name="name"
+              aria-invalid={invalid("name")}
+              aria-describedby={messageId}
+              className={inputClass}
+              value={form.name}
+              onChange={update("name")}
+              autoFocus
+              autoComplete="off"
+            />
+          </EditField>
+          <EditField label="Owner">
+            <input
+              name="owner"
+              aria-invalid={invalid("owner")}
+              aria-describedby={messageId}
+              className={inputClass}
+              list="owner-options" // suggestions come from the quick-add form's datalist
+              value={form.owner}
+              onChange={update("owner")}
+              autoComplete="off"
+            />
+          </EditField>
+          <EditField label="Qty">
+            <input
+              name="quantity"
+              aria-invalid={invalid("quantity")}
+              aria-describedby={messageId}
+              type="number"
+              min="1"
+              step="1"
+              inputMode="numeric"
+              className={inputClass}
+              value={form.quantity}
+              onChange={update("quantity")}
+            />
+          </EditField>
+          <EditField label="Expires" className="col-span-2 @[640px]:col-span-1">
+            <input
+              name="expiry"
+              aria-invalid={invalid("expiry")}
+              aria-describedby={messageId}
+              type="date"
+              className={inputClass}
+              value={form.expiry}
+              onChange={update("expiry")}
+            />
+          </EditField>
+        </div>
+        <p id={messageId} className="mt-2 text-sm text-slate-600 dark:text-slate-300" role="status" aria-live="polite">
+          {problem ? (
+            <span className="font-semibold text-red-600 dark:text-red-400">{problem.message}</span>
+          ) : (
+            "Enter saves, Esc cancels."
+          )}
+        </p>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            type="submit"
+            className="h-11 flex-1 rounded-lg bg-sky-700 px-6 text-base font-semibold text-white hover:bg-sky-800 focus:outline-none focus:ring-2 focus:ring-sky-400 @[640px]:flex-none"
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="h-11 rounded-lg px-4 text-base font-semibold text-slate-700 ring-1 ring-slate-300 hover:bg-slate-200 focus:outline-none focus:ring-2 focus:ring-sky-400 dark:text-slate-200 dark:ring-slate-600 dark:hover:bg-slate-800"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={onDelete}
+            className="ml-auto h-11 rounded-lg px-4 text-base font-semibold text-red-700 hover:bg-red-100 focus:outline-none focus:ring-2 focus:ring-red-400 dark:text-red-400 dark:hover:bg-red-950"
+          >
+            Delete
+          </button>
+        </div>
+      </form>
+    </li>
+  );
+}
+
+// Dropdown above the list. value is an owner key, or "" for all owners.
+function OwnerFilter({ owners, value, onChange }) {
+  return (
+    <div className="flex w-full flex-wrap items-center gap-2 @[640px]:w-auto">
+      <label htmlFor="owner-filter" className="shrink-0 text-base font-medium text-slate-700 dark:text-slate-200">
+        Show
+      </label>
+      <select
+        id="owner-filter"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="h-11 min-w-[8rem] max-w-full flex-1 truncate rounded-lg border @[640px]:w-64 @[640px]:flex-none border-slate-300 bg-white px-3 text-base text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-400 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+      >
+        <option value="">All owners</option>
+        {owners.map((o) => (
+          <option key={o.key} value={o.key}>
+            {o.name} ({pluralItems(o.count)})
+          </option>
+        ))}
+      </select>
+      {value && (
+        <button
+          type="button"
+          onClick={() => onChange("")}
+          className="h-11 shrink-0 rounded-lg px-3 text-sm font-semibold text-sky-800 hover:bg-sky-100 focus:outline-none focus:ring-2 focus:ring-sky-400 dark:text-sky-300 dark:hover:bg-sky-900/60"
+        >
+          Show all
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Shown where a removed item was, for a few seconds. Nothing floats over the list.
+function UndoRow({ removal, onUndo }) {
+  return (
+    <li
+      className="flex items-center gap-3 rounded-xl border-2 border-dashed border-slate-300 py-1 pl-4 pr-1 dark:border-slate-600"
+      role="status"
+    >
+      <span className="min-w-0 flex-1 truncate text-slate-700 dark:text-slate-200">
+        {removal.item.name} {removal.reason}.
+      </span>
+      <button
+        type="button"
+        onClick={onUndo}
+        className="h-11 shrink-0 rounded-lg bg-slate-900 px-5 text-base font-semibold text-white hover:bg-slate-700 focus:outline-none focus:ring-2 focus:ring-sky-400 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-300"
+      >
+        Undo
+      </button>
+    </li>
+  );
+}
+
+// ownerNames maps an owner key to the readable name shown on every row.
+// removal is the item just removed (or null); its Undo row sits where it was.
+function ItemList({ items, removal, ownerNames, today, editingId, actions, filterName, onClearFilter }) {
+  if (items.length === 0 && filterName) {
+    return (
+      <div className="rounded-xl border-2 border-dashed border-slate-300 p-8 text-center text-slate-500 dark:border-slate-700 dark:text-slate-400">
+        <p className="[overflow-wrap:anywhere]">Nothing of {filterName}'s in the fridge right now.</p>
+        <button
+          type="button"
+          onClick={onClearFilter}
+          className="mt-3 h-11 rounded-lg bg-sky-700 px-5 text-base font-semibold text-white hover:bg-sky-800 focus:outline-none focus:ring-2 focus:ring-sky-400"
+        >
+          Show all owners
+        </button>
+      </div>
+    );
+  }
+  if (items.length === 0) {
+    return (
+      <p className="rounded-xl border-2 border-dashed border-slate-300 p-8 text-center text-slate-500 dark:border-slate-700 dark:text-slate-400">
+        The fridge is empty. Add the first item above.
+      </p>
+    );
+  }
+  return (
+    <ul className="flex flex-col gap-2" aria-label="Fridge items, soonest expiry first">
+      {items.map((item) =>
+        item.id === removal?.item.id ? (
+          <UndoRow key={item.id} removal={removal} onUndo={actions.undoRemove} />
+        ) : item.id === editingId ? (
+          <ItemEditRow
+            key={item.id}
+            item={item}
+            onSave={(changes) => actions.update(item.id, changes)}
+            onCancel={actions.stopEditing}
+            onDelete={() => actions.remove(item.id, "deleted")}
+          />
+        ) : (
+          <ItemRow
+            key={item.id}
+            item={item}
+            ownerName={ownerNames.get(ownerKey(item.owner)) ?? item.owner}
+            today={today}
+            onEdit={() => actions.startEditing(item.id)}
+            onQuantityChange={(delta) => actions.changeQuantity(item.id, delta)}
+            onUsedUp={() => actions.remove(item.id, "used up")}
+            onDelete={() => actions.remove(item.id, "deleted")}
+          />
+        )
+      )}
+    </ul>
+  );
+}
+
+// Message about saved data (unreadable, partly damaged, or storage blocked).
+function StorageNotice({ message, onDismiss }) {
+  if (!message) return null;
+  return (
+    <div
+      role="alert"
+      className="mb-3 flex items-center gap-3 rounded-xl border border-amber-300 bg-amber-50 py-2 pl-4 pr-2 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
+    >
+      <span className="min-w-0 flex-1">{message}</span>
+      <button
+        type="button"
+        onClick={onDismiss}
+        className="h-11 rounded-lg px-3 text-sm font-semibold hover:bg-amber-100 focus:outline-none focus:ring-2 focus:ring-amber-400 dark:hover:bg-amber-900"
+      >
+        Dismiss
+      </button>
+    </div>
+  );
+}
+
+/* ---------- State hook ---------- */
+
+// All item state and actions in one place. Items load from localStorage once,
+// and are saved again every time they change.
+function useFridgeItems() {
+  const [initial] = useState(loadItems); // runs once, on first render
+  const [items, setItems] = useState(initial.items);
+  const [notice, setNotice] = useState(initial.notice);
+  const [editingId, setEditingId] = useState(null); // only one item is edited at a time
+  const [lastRemoval, setLastRemoval] = useState(null); // { item, reason, at }
+
+  // Save on every change. If saving fails (quota, blocked storage), say so once.
+  useEffect(() => {
+    if (!saveItems(items)) {
+      setNotice((prev) => prev || "Changes can't be saved in this browser right now.");
+    }
+  }, [items]);
+
+  // Hide the Undo row after a few seconds; a new removal restarts the timer.
+  useEffect(() => {
+    if (!lastRemoval) return undefined;
+    const timer = setTimeout(() => setLastRemoval(null), UNDO_MS);
+    return () => clearTimeout(timer);
+  }, [lastRemoval]);
+
+  const actions = {
+    add: (item) => setItems((prev) => [...prev, item]),
+
+    update: (id, changes) => {
+      setItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...changes } : item)));
+      setEditingId(null);
+    },
+
+    changeQuantity: (id, delta) =>
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === id ? { ...item, quantity: Math.max(1, item.quantity + delta) } : item
+        )
+      ),
+
+    // reason is shown in the Undo row: "deleted" or "used up"
+    remove: (id, reason) => {
+      const item = items.find((i) => i.id === id);
+      if (!item) return;
+      setItems((prev) => prev.filter((i) => i.id !== id));
+      setLastRemoval({ item, reason, at: Date.now() });
+      if (editingId === id) setEditingId(null);
+    },
+
+    // Puts the item back exactly as it was (same id and createdAt, so same sort position).
+    undoRemove: () => {
+      if (!lastRemoval) return;
+      const { item } = lastRemoval;
+      setItems((prev) => (prev.some((i) => i.id === item.id) ? prev : [...prev, item]));
+      setLastRemoval(null);
+    },
+
+    startEditing: setEditingId,
+    stopEditing: () => setEditingId(null),
+    dismissNotice: () => setNotice(""),
+  };
+
+  return { items, editingId, lastRemoval, notice, actions };
+}
+
+/* ---------- Layout width ---------- */
+
+// The phone/tablet/desktop layouts respond to the app's own width (CSS container
+// queries on the root), not the window's. Some hosts lay an embedded page out
+// wider than the phone screen it is shown on, which pushed fields and buttons
+// off the right edge. When the page is wider than the screen, cap the app at
+// the screen width so it lays itself out for the space people can actually see.
+function getScreenCap() {
+  // Only on touch-first devices (phones, tablets, browser device emulation), so a
+  // zoomed-out or multi-monitor desktop browser is never squeezed.
+  if (!window.matchMedia?.("(pointer: coarse)").matches) return null;
+  const scr = window.screen;
+  if (!scr?.width || !scr?.height) return null;
+  const orientation = scr.orientation?.type;
+  const screenWidth = orientation
+    ? orientation.startsWith("landscape")
+      ? Math.max(scr.width, scr.height)
+      : Math.min(scr.width, scr.height)
+    : Math.max(scr.width, scr.height); // no orientation info: only cap when clearly too wide
+  return window.innerWidth > screenWidth + 1 ? screenWidth : null;
+}
+
+function useScreenCap() {
+  const [cap, setCap] = useState(getScreenCap);
+  useEffect(() => {
+    const update = () => setCap(getScreenCap());
+    window.addEventListener("resize", update);
+    window.screen.orientation?.addEventListener?.("change", update);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.screen.orientation?.removeEventListener?.("change", update);
+    };
+  }, []);
+  return cap;
+}
+
+/* ---------- App ---------- */
+
+function FridgeTracker() {
+  const { items, editingId, lastRemoval, notice, actions } = useFridgeItems();
+  const screenCap = useScreenCap();
+  const today = startOfToday();
+
+  // Owner filter: { key, name } of the selected owner, or null for all owners.
+  // The name is kept so the dropdown and empty state still read well
+  // after that owner's last item is deleted (Undo can bring it back).
+  const [ownerFilter, setOwnerFilter] = useState(null);
+
+  const sortedItems = useMemo(() => sortByExpiry(items), [items]);
+  const owners = useMemo(() => groupOwners(items), [items]);
+  const knownOwners = useMemo(() => owners.map((o) => o.name), [owners]);
+  const ownerNames = useMemo(() => new Map(owners.map((o) => [o.key, o.name])), [owners]);
+
+  // Dropdown options: owners in the fridge, plus the selected one if it has no items left.
+  const filterOptions =
+    ownerFilter && !owners.some((o) => o.key === ownerFilter.key)
+      ? [...owners, { ...ownerFilter, count: 0 }].sort((a, b) => a.name.localeCompare(b.name))
+      : owners;
+  const selectedName = ownerFilter
+    ? owners.find((o) => o.key === ownerFilter.key)?.name ?? ownerFilter.name
+    : "";
+
+  const visibleItems = useMemo(
+    () => (ownerFilter ? sortedItems.filter((i) => ownerKey(i.owner) === ownerFilter.key) : sortedItems),
+    [sortedItems, ownerFilter]
+  );
+
+  // The list as drawn: visible items plus the just-removed one (as an Undo row),
+  // kept in expiry order so the Undo row appears exactly where the item was.
+  const listRows = useMemo(
+    () =>
+      lastRemoval && !visibleItems.some((i) => i.id === lastRemoval.item.id)
+        ? sortByExpiry([...visibleItems, lastRemoval.item])
+        : visibleItems,
+    [visibleItems, lastRemoval]
+  );
+
+  const chooseOwner = (key) => setOwnerFilter(key ? filterOptions.find((o) => o.key === key) ?? null : null);
+  const clearFilter = () => setOwnerFilter(null);
+
+  // If an added or edited item no longer matches the filter, show all owners,
+  // so the item you just touched never vanishes from view.
+  const keepVisible = (owner) => {
+    if (ownerFilter && ownerKey(owner) !== ownerFilter.key) clearFilter();
+  };
+  const listActions = {
+    ...actions,
+    update: (id, changes) => {
+      actions.update(id, changes);
+      keepVisible(changes.owner);
+    },
+  };
+  const addItem = (item) => {
+    actions.add(item);
+    keepVisible(item.owner);
+  };
+
+  return (
+    <div
+      className="@container min-h-full bg-slate-50 pb-8 dark:bg-slate-950"
+      style={screenCap ? { maxWidth: screenCap } : undefined}
+    >
+      <header className="bg-sky-900 px-4 pb-4 pt-6 @[640px]:px-8 dark:bg-sky-950">
+        <div className="mx-auto max-w-4xl">
+          <h1 className="mb-4 font-display text-4xl font-bold leading-tight text-white">
+            Shared fridge
+          </h1>
+          <QuickAddForm onAdd={addItem} knownOwners={knownOwners} />
+        </div>
+      </header>
+      <main className="px-4 py-6 @[640px]:px-8">
+        <div className="mx-auto max-w-4xl">
+          <StorageNotice message={notice} onDismiss={actions.dismissNotice} />
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <h2 className="text-xl font-semibold text-slate-900 [overflow-wrap:anywhere] dark:text-slate-50">
+              {selectedName ? `${selectedName}'s food` : "Soonest to expire"}
+            </h2>
+            <OwnerFilter
+              owners={filterOptions}
+              value={ownerFilter?.key ?? ""}
+              onChange={chooseOwner}
+            />
+          </div>
+          <div className="mb-3">
+            <ExpirySummary items={visibleItems} totalCount={items.length} today={today} />
+          </div>
+          <ItemList
+            items={listRows}
+            removal={lastRemoval}
+            ownerNames={ownerNames}
+            today={today}
+            editingId={editingId}
+            actions={listActions}
+            filterName={selectedName}
+            onClearFilter={clearFilter}
+          />
+          <p className="mt-4 text-sm text-slate-500 dark:text-slate-400">
+            Tap an item to edit it. Your list is saved in this browser. The first visit starts with
+            sample items.
+          </p>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(<FridgeTracker />);
+</script>
+</body>
+</html>
